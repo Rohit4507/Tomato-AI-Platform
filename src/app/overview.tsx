@@ -19,7 +19,7 @@ import {
   ChevronDown,
   Search,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 const logos: Record<string, string> = {
   OpenAI: "openai",
   Anthropic: "claude-color",
@@ -234,10 +234,18 @@ export default function Overview({
   sample,
 }: any) {
   const [gran, set] = useState("");
+  const [now, setNow] = useState(0);
   const idx = periods.indexOf(range),
     hours = [24, 168, 720, 1][idx],
-    now = Date.now(),
     duration = hours * 3600000;
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => setNow(Date.now()));
+    const timer = setInterval(() => setNow(Date.now()), 60000);
+    return () => {
+      cancelAnimationFrame(frame);
+      clearInterval(timer);
+    };
+  }, []);
   const opts =
     idx === 3
       ? ["5 min", "15 min"]
@@ -321,9 +329,11 @@ export default function Overview({
           (rows.filter((r) => title(r.provider) === name).length * 100) /
           rows.length,
       );
-  let pos = 0;
   const pie = shares
-    .map((s, i) => `${colors[i]} ${pos}% ${(pos += s)}%`)
+    .map((s, i) => {
+      const start = shares.slice(0, i).reduce((sum, value) => sum + value, 0);
+      return `${colors[i]} ${start}% ${start + s}%`;
+    })
     .join(",");
   if (page === "Traces") return <Table {...{ rows, go, open }} full />;
   return (

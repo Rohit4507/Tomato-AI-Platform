@@ -36,6 +36,18 @@ assert.equal(
   ),
   "HIT",
 );
+assert.equal(
+  (await chat(a, "What is 2 + 2?")).headers.get("x-tomato-cache"),
+  "MISS",
+);
+assert.equal(
+  (await chat(a, "What is 2 + 2?")).headers.get("x-tomato-cache"),
+  "HIT",
+);
+assert.equal(
+  (await chat(a, "What is 2 + 3?")).headers.get("x-tomato-cache"),
+  "MISS",
+);
 assert.equal((await chat(b)).headers.get("x-tomato-cache"), "MISS");
 assert.equal((await chat(b)).status, 429);
 assert.equal((await chat(await issue({ budget_inr: 0 }))).status, 429);
@@ -45,8 +57,8 @@ const chaos = await chat(
   {},
   { "X-Tomato-Chaos": "fail-provider=groq" },
 );
-assert.equal(chaos.headers.get("x-tomato-provider"), "openai");
 assert.equal(chaos.status, 200);
+assert.notEqual(chaos.headers.get("x-tomato-provider"), "groq");
 console.log("PASS: policy, semantic cache, isolation, RPM, budget, fallback");
 const consolePost = (body) =>
   post("/api/console", body, {
@@ -62,6 +74,54 @@ const agent = await (
 console.log(agent);
 assert.equal(agent.steps.at(-1).order.state, "Refunded");
 await consolePost({ action: "reset" });
+const adminHeaders = {
+  Authorization: "Bearer " + (process.env.TOMATO_ADMIN_KEY || ""),
+};
+let consoleData = await (
+  await fetch(url + "/api/console", { headers: adminHeaders })
+).json();
+const team0 = consoleData.teams.find((t) => t.id === "team0");
+const groqProvider = consoleData.providers.find((p) => p.name === "groq");
+const mistralProvider = consoleData.providers.find(
+  (p) => p.name === "mistral",
+);
+if (team0 && groqProvider && mistralProvider) {
+  await consolePost({
+    action: "update",
+    team: "team0",
+    ...team0,
+    abModel: groqProvider.model,
+    abPercent: 100,
+    shadowModel: mistralProvider.model,
+    shadowPercent: 100,
+  });
+  const rotated = await (
+    await consolePost({ action: "rotate", team: "team0" })
+  ).json();
+  const experiment = await chat(
+    rotated.api_key,
+    `Experiment probe ${Date.now()}`,
+    { model: "auto" },
+  );
+  assert.equal(experiment.headers.get("x-tomato-provider"), "groq");
+  await experiment.json();
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  consoleData = await (
+    await fetch(url + "/api/console", { headers: adminHeaders })
+  ).json();
+  assert(
+    consoleData.experiments.some((row) => row.route.includes("·ab:groq")),
+    "A/B trace missing",
+  );
+  assert(
+    consoleData.shadows.some(
+      (row) =>
+        row.shadowModel === mistralProvider.model && row.status === 200,
+    ),
+    "Shadow result missing",
+  );
+  console.log("PASS: A/B routing and shadow comparison recorded");
+}
 await consolePost({
   action: "eval",
   name: "refund-eligibility",

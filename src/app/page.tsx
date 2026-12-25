@@ -85,8 +85,12 @@ const defaults = {
   blocked: [],
   threshold: 0.94,
   ttl: 900,
+  abModel: "",
+  abPercent: 0,
+  shadowModel: "",
+  shadowPercent: 0,
 };
-function Fields({ form, set }: any) {
+function Fields({ form, set, providers = [] }: any) {
   return (
     <div className="fields">
       {Object.entries({
@@ -127,6 +131,54 @@ function Fields({ form, set }: any) {
           placeholder="Comma separated"
           value={form.blocked.join(",")}
           onChange={(e) => set({ ...form, blocked: e.target.value.split(",") })}
+        />
+      </label>
+      <label>
+        A/B candidate model
+        <select
+          value={form.abModel || ""}
+          onChange={(e) => set({ ...form, abModel: e.target.value })}
+        >
+          <option value="">Disabled</option>
+          {providers.map((p: any) => (
+            <option key={p.name} value={p.model}>
+              {p.model}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        A/B traffic %
+        <input
+          type="number"
+          min="0"
+          max="100"
+          value={form.abPercent || 0}
+          onChange={(e) => set({ ...form, abPercent: e.target.value })}
+        />
+      </label>
+      <label>
+        Shadow candidate model
+        <select
+          value={form.shadowModel || ""}
+          onChange={(e) => set({ ...form, shadowModel: e.target.value })}
+        >
+          <option value="">Disabled</option>
+          {providers.map((p: any) => (
+            <option key={p.name} value={p.model}>
+              {p.model}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        Shadow traffic %
+        <input
+          type="number"
+          min="0"
+          max="100"
+          value={form.shadowPercent || 0}
+          onChange={(e) => set({ ...form, shadowPercent: e.target.value })}
         />
       </label>
     </div>
@@ -176,9 +228,14 @@ export default function Home() {
     }
   }, []);
   useEffect(() => {
-    refresh();
+    const initial = setTimeout(() => {
+      void refresh();
+    }, 0);
     const timer = setInterval(refresh, 7000);
-    return () => clearInterval(timer);
+    return () => {
+      clearTimeout(initial);
+      clearInterval(timer);
+    };
   }, [refresh]);
   const sample = mode
     ? mode === "Sample data"
@@ -411,7 +468,7 @@ export default function Home() {
                         ? "PII redaction on · Blocked: " +
                           (t.blocked.join(", ") || "None")
                         : page === "Routing"
-                          ? `${t.policy} · Cache ${t.ttl}s · Threshold ${t.threshold}`
+                          ? `${t.policy} · Cache ${t.ttl}s · Threshold ${t.threshold}${t.abPercent ? ` · A/B ${t.abPercent}% ${t.abModel}` : ""}${t.shadowPercent ? ` · Shadow ${t.shadowPercent}% ${t.shadowModel}` : ""}`
                           : `₹${t.spent.toFixed(4)} / ₹${t.budget} · ${t.tokens.toLocaleString()} / ${t.limit.toLocaleString()} tokens · ${t.rpm} RPM`}
                     </p>
                   </div>
@@ -428,6 +485,21 @@ export default function Home() {
                 </section>
               ))}
             </div>
+          )}
+          {page === "Routing" && d.experiments?.length > 0 && (
+            <section className="box padded stack">
+              <h3>Online A/B metrics</h3>
+              <p>Recorded gateway traces grouped by experiment route and model.</p>
+              {d.experiments.map((row: any, i: number) => (
+                <div className="item row" key={i}>
+                  {row.route} · {row.model}
+                  <b>
+                    {row.count} requests · {row.errorRate.toFixed(1)}% errors ·{" "}
+                    {row.avgLatency} ms · ₹{row.avgCost.toFixed(5)}
+                  </b>
+                </div>
+              ))}
+            </section>
           )}
           {page === "Providers" && (
             <>
@@ -636,7 +708,7 @@ export default function Home() {
                   });
                 }}
               >
-                <Fields {...{ form, set }} />
+                <Fields {...{ form, set, providers: d.providers }} />
                 <button className="dark" disabled={busy}>
                   Save team
                 </button>
