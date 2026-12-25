@@ -4,7 +4,8 @@ import { createHash, randomBytes } from "node:crypto";
 export const demo =
   process.env.TOMATO_DEMO === "true" &&
   !process.env.OPENAI_API_KEY &&
-  !process.env.GROQ_API_KEY;
+  !process.env.GROQ_API_KEY &&
+  !process.env.MISTRAL_API_KEY;
 export const hooks = process.env.TOMATO_EVAL === "true";
 export const providers = [
   {
@@ -14,6 +15,7 @@ export const providers = [
     key: process.env.OPENAI_API_KEY,
     input: 0.15,
     output: 0.6,
+    quality: 95,
   },
   {
     name: "groq",
@@ -22,6 +24,16 @@ export const providers = [
     key: process.env.GROQ_API_KEY,
     input: 0.075,
     output: 0.3,
+    quality: 80,
+  },
+  {
+    name: "mistral",
+    model: "mistral-small-latest",
+    url: "https://api.mistral.ai/v1",
+    key: process.env.MISTRAL_API_KEY,
+    input: 0.1,
+    output: 0.3,
+    quality: 88,
   },
 ].filter((p) => demo || p.key);
 export const digest = (s: string) =>
@@ -46,6 +58,15 @@ export function options(x: any) {
     policy: ["fastest", "quality"].includes(x.policy) ? x.policy : "cheapest",
     threshold: num(x.threshold, 0.94, 1),
     ttl: Math.floor(num(x.ttl, 900, 86400)),
+    abModel: clean(String(x.ab_model ?? x.abModel ?? "")).slice(0, 120),
+    abPercent: Math.floor(num(x.ab_percent ?? x.abPercent, 0, 100)),
+    shadowModel: clean(String(x.shadow_model ?? x.shadowModel ?? "")).slice(
+      0,
+      120,
+    ),
+    shadowPercent: Math.floor(
+      num(x.shadow_percent ?? x.shadowPercent, 0, 100),
+    ),
   };
 }
 export async function provision(x: any) {
@@ -100,14 +121,45 @@ export function seed() {
   })());
 }
 export function clean(s: string) {
+  const fromBlock = (zero: number) => (c: string) =>
+    String(c.charCodeAt(0) - zero);
   return s
-    .replace(/[०-९]/g, (c) => String(c.charCodeAt(0) - 2406))
+    // Hindi and other Indic/Arabic digit blocks are normalized first so the
+    // ASCII phone, Aadhaar and PAN patterns below also catch PII typed with
+    // Devanagari, Bengali, Gujarati, Gurmukhi, Oriya, Tamil, Kannada or
+    // Malayalam digits.
+    .replace(/[\u0966-\u096f]/g, fromBlock(0x0966))
+    .replace(/[\u09e6-\u09ef]/g, fromBlock(0x09e6))
+    .replace(/[\u0a66-\u0a6f]/g, fromBlock(0x0a66))
+    .replace(/[\u0ae6-\u0aef]/g, fromBlock(0x0ae6))
+    .replace(/[\u0b66-\u0b6f]/g, fromBlock(0x0b66))
+    .replace(/[\u0be6-\u0bef]/g, fromBlock(0x0be6))
+    .replace(/[\u0ce6-\u0cef]/g, fromBlock(0x0ce6))
+    .replace(/[\u0d66-\u0d6f]/g, fromBlock(0x0d66))
+    .replace(/[\u0660-\u0669]/g, fromBlock(0x0660))
+    .replace(/[\u06f0-\u06f9]/g, fromBlock(0x06f0))
     .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, "[EMAIL]")
+    .replace(/\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b/gi, "[GSTIN]")
+    .replace(/\b[A-Z]{4}0[A-Z0-9]{6}\b/gi, "[IFSC]")
     .replace(/\b[A-Z]{5}\d{4}[A-Z]\b/gi, "[PAN]")
+    .replace(
+      /(?<![\w._%+-])[A-Za-z0-9._-]{2,}@[A-Za-z][A-Za-z0-9]{1,}(?![\w.-])/g,
+      "[UPI]",
+    )
     .replace(/(?<!\d)\d{4}[ -]?\d{4}[ -]?\d{4}(?!\d)/g, "[AADHAAR]")
     .replace(
       /(?<!\d)(?:\+?\d{1,3}[ .-]?)?\(?\d{3,5}\)?[ .-]?\d{3,5}[ .-]?\d{2,4}(?!\d)/g,
       (m) => (m.replace(/\D/g, "").length >= 10 ? "[PHONE]" : m),
+    )
+    // Labelled names in English or Hindi/Devanagari. Numeric Hindi PII is
+    // already handled by the patterns above after digit normalization.
+    .replace(
+      /((?<![\p{L}])(?:full\s+name|customer\s+name|name|पूरा\s+नाम|नाम)(?:\s*[:：\-]\s*|\s+(?:is|है)\s+))([\p{L}][\p{L}\p{M}'’.-]*(?:\s+[\p{L}][\p{L}\p{M}'’.-]*){0,3})/giu,
+      "$1[NAME]",
+    )
+    .replace(
+      /((?<![\p{L}])(?:address|पता)\s*[:：\-]\s*)([^\n\r]{3,120})/giu,
+      "$1[ADDRESS]",
     );
 }
 export function scrub(x: any): any {
@@ -120,6 +172,93 @@ export function scrub(x: any): any {
             Object.entries(x).map(([k, v]) => [clean(k), scrub(v)]),
           )
         : x;
+}
+// Cache-safety entity signature. Two queries that differ in a number
+// (₹500 vs ₹5000), an order id (1042 vs 1044), a date, or a modality word
+// ("cancel" vs "don't cancel", "today" vs "yesterday") MUST never share a
+// cache entry — otherwise the semantic cache would serve a wrong answer.
+// We fold an order-independent signature of those entities into the cache
+// key, so any difference forces a cache MISS (fail-closed). PII has already
+// been scrubbed, so the surviving digits are exactly the answer-relevant
+// amounts / ids / dates we must guard on.
+const MODALITY_ALIASES: Record<string, string> = {
+  dont: "don't",
+  "doesnt": "doesn't",
+  "isnt": "isn't",
+  "didnt": "didn't",
+  cant: "can't",
+  todays: "today",
+  "today's": "today",
+  yesterdays: "yesterday",
+  "yesterday's": "yesterday",
+  tomorrows: "tomorrow",
+  "tomorrow's": "tomorrow",
+};
+const MODALITY = [
+  "not",
+  "no",
+  "never",
+  "don't",
+  "dont",
+  "doesn't",
+  "doesnt",
+  "isn't",
+  "isnt",
+  "didn't",
+  "didnt",
+  "cannot",
+  "can't",
+  "cant",
+  "cancel",
+  "only",
+  "refund",
+  "today",
+  "todays",
+  "today's",
+  "yesterday",
+  "yesterdays",
+  "yesterday's",
+  "now",
+  "latest",
+  "current",
+  "tomorrow",
+  "tomorrows",
+  "tomorrow's",
+  "delivered",
+  "cancelled",
+  "before",
+  "after",
+  "between",
+  "earlier",
+  "later",
+  "first",
+  "last",
+  "more",
+  "less",
+  "above",
+  "below",
+  "under",
+  "over",
+  "without",
+  "except",
+  "transit",
+];
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export function entitySig(s: string): string {
+  const text = String(s ?? "")
+    .toLowerCase()
+    .replace(/[’‘]/g, "'");
+  const nums = (text.match(/\d+/g) ?? [])
+    .map(Number)
+    .sort((a, b) => a - b);
+  const mods = [
+    ...new Set(
+      MODALITY.filter((w) =>
+        new RegExp(`\\b${escapeRegExp(w)}\\b`).test(text),
+      ).map((w) => MODALITY_ALIASES[w] ?? w),
+    ),
+  ].sort();
+  return "n:" + nums.join(",") + "|m:" + mods.join(",");
 }
 export function render(body: string, vars: any) {
   return body.replace(/{{(\w+)}}/g, (_, k) => String(vars?.[k] ?? ""));

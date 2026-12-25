@@ -1,5 +1,5 @@
 import { db } from "@/db";
-import { teams, traces, prompts } from "@/db/schema";
+import { teams, traces, prompts, shadows } from "@/db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { after } from "next/server";
 import Ajv from "ajv";
@@ -7,12 +7,19 @@ import {
   demo,
   digest,
   embedding,
+  entitySig,
   providers,
   render,
   scrub,
   simulate,
   hooks,
 } from "./core";
+import {
+  enqueueTrace,
+  processTraceOutbox,
+  startTraceProcessor,
+} from "./trace-pipeline";
+startTraceProcessor();
 const cache = new Map<
   string,
   { until: number; group: string; terms: string; v: number[]; reply: any }
@@ -38,16 +45,168 @@ async function vector(q: string) {
   const norm = Math.hypot(...v);
   return v.map((n) => n / norm);
 }
-const circuits = new Map<string, { fail: number; until: number; ms: number }>();
-const queue: (typeof traces.$inferInsert)[] = [];
-async function flush() {
-  const batch = queue.splice(0, 200);
-  if (batch.length)
-    try {
-      await db.insert(traces).values(batch);
-    } catch {
-      if (queue.length < 5000) queue.unshift(...batch);
+// Rolling-window circuit breaker (one per provider, process-local).
+// OPEN when 5 consecutive failures OR >=50% failures over the last >=10 calls
+// in a 60s window. After the cooldown a single half-open PROBE is admitted;
+// its success closes the breaker, its failure re-opens it with a doubled
+// cooldown (capped). This is what lets the gateway keep serving during a
+// provider outage — and what the chaos header exercises.
+const WINDOW = 60000;
+type Circuit = {
+  window: { t: number; ok: boolean }[];
+  consec: number;
+  until: number;
+  cooldown: number;
+  probingUntil: number;
+  ms: number;
+};
+const circuits = new Map<string, Circuit>();
+function state(name: string): Circuit {
+  let s = circuits.get(name);
+  if (!s) {
+    s = {
+      window: [],
+      consec: 0,
+      until: 0,
+      cooldown: 30000,
+      probingUntil: 0,
+      ms: name === "groq" ? 300 : 800,
+    };
+    circuits.set(name, s);
+  }
+  return s;
+}
+function recordOutcome(s: Circuit, ok: boolean) {
+  const now = Date.now();
+  s.window.push({ t: now, ok });
+  s.window = s.window.filter((x) => now - x.t < WINDOW);
+  if (ok) {
+    s.consec = 0;
+    s.probingUntil = 0;
+    s.until = 0;
+    s.cooldown = 30000;
+    return;
+  }
+  s.consec++;
+  s.probingUntil = 0;
+  const total = s.window.length;
+  const failed = s.window.filter((x) => !x.ok).length;
+  if (s.consec >= 5 || (total >= 10 && failed / total >= 0.5)) {
+    s.until = now + s.cooldown;
+    s.cooldown = Math.min(s.cooldown * 2, 300000);
+    s.consec = 0;
+  }
+}
+// True => skip this provider and fall back to the next one.
+function shouldSkip(s: Circuit, now: number): boolean {
+  if (s.until > now) return true; // currently open
+  if (s.until !== 0) {
+    if (s.probingUntil > now) return true; // a probe lease is already in flight
+    s.probingUntil = now + 30000; // cooled down -> admit one half-open probe
+    return false;
+  }
+  return false; // never opened
+}
+function clearProbe(s: Circuit) {
+  s.probingUntil = 0;
+}
+const bucket = (seed: string) =>
+  Number.parseInt(digest(seed).slice(0, 8), 16) % 100;
+function textOf(reply: any): string {
+  const message = reply?.choices?.[0]?.message;
+  if (typeof message?.content === "string") return message.content;
+  if (message?.tool_calls?.length) return JSON.stringify(message.tool_calls);
+  return reply?.choices?.[0]?.delta?.content || "";
+}
+async function recordShadow(input: {
+  team: string;
+  traceId: string;
+  primary: (typeof providers)[number];
+  candidate: (typeof providers)[number];
+  messages: any[];
+  primaryText: string;
+  maxTokens: number;
+}) {
+  const started = Date.now();
+  let status = 502;
+  let tokens = 0;
+  let cost = 0;
+  let similarity = 0;
+  let detail = "";
+  try {
+    const payload = {
+      model: input.candidate.model,
+      messages: input.messages,
+      stream: false,
+      max_completion_tokens: input.maxTokens,
+    };
+    let reply: any;
+    if (demo) {
+      await wait(35);
+      reply = simulate({ ...payload, tools: undefined });
+      status = 200;
+    } else {
+      const res = await fetch(input.candidate.url + "/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + input.candidate.key,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(25000),
+      });
+      status = res.status;
+      if (!res.ok) throw Error("shadow provider failed");
+      reply = await res.json();
+      status = 200;
     }
+    const usage = reply.usage;
+    if (usage) {
+      tokens = usage.total_tokens || 0;
+      cost =
+        ((input.candidate.input * (usage.prompt_tokens || 0) +
+          input.candidate.output * (usage.completion_tokens || 0)) *
+          85) /
+        1e6;
+    }
+    const score = (text: string) =>
+      new Set(
+        text
+          .toLowerCase()
+          .match(/[\p{L}\d]+/gu)
+          ?.map((word) =>
+            word === "repayment" || word === "reimbursement"
+              ? "refund"
+              : word === "price" || word === "fee"
+                ? "cost"
+                : word,
+          ) || [],
+      );
+    const a = score(input.primaryText);
+    const b = score(textOf(reply));
+    const common = [...a].filter((word) => b.has(word)).length;
+    similarity = a.size || b.size ? common / Math.max(a.size, b.size) : 1;
+  } catch {
+    detail = "Shadow request failed";
+  }
+  await db
+    .insert(shadows)
+    .values({
+      time: started,
+      team: input.team,
+      sourceTrace: input.traceId,
+      primaryProvider: input.primary.name,
+      primaryModel: input.primary.model,
+      shadowProvider: input.candidate.name,
+      shadowModel: input.candidate.model,
+      status,
+      latency: Date.now() - started,
+      tokens,
+      cost,
+      similarity,
+      detail,
+    })
+    .catch(() => undefined);
 }
 const wait = (n: number) => new Promise((r) => setTimeout(r, n));
 export async function gateway(
@@ -94,7 +253,7 @@ export async function gateway(
         .where(eq(teams.id, teamId));
       held = 0;
     }
-    queue.push({
+    const event = {
       time: start,
       id,
       provider,
@@ -109,8 +268,14 @@ export async function gateway(
       status,
       source: internal?.source || "API",
       detail,
-    });
-    after(flush);
+    };
+    if (!teamId) {
+      await enqueueTrace(event);
+      after(() => processTraceOutbox().catch(() => undefined));
+      return;
+    }
+    await enqueueTrace(event);
+    after(() => processTraceOutbox().catch(() => undefined));
   }
   async function error(code: number, message: string) {
     status = code;
@@ -197,27 +362,32 @@ export async function gateway(
       : null;
     const choices = [...providers];
     const pinned = choices.find((p) => p.model === b.model);
-    route = pinned ? "explicit" : t.policy;
-    const state = (name: string) => {
-      if (!circuits.has(name))
-        circuits.set(name, {
-          fail: 0,
-          until: 0,
-          ms: name === "groq" ? 300 : 800,
-        });
-      return circuits.get(name)!;
-    };
-    choices.sort((a, c) =>
-      pinned
-        ? a === pinned
-          ? -1
-          : 1
-        : t.policy === "fastest"
-          ? state(a.name).ms - state(c.name).ms
-          : t.policy === "quality"
-            ? c.input - a.input
-            : a.input - c.input,
-    );
+    const abCandidate =
+      !pinned && t.abModel
+        ? choices.find((p) => p.model === t.abModel)
+        : undefined;
+    const ab =
+      abCandidate &&
+      t.abPercent > 0 &&
+      bucket(teamId + ":" + id) < t.abPercent
+        ? abCandidate
+        : undefined;
+    route = pinned
+      ? "explicit"
+      : ab
+        ? `${t.policy}·ab:${ab.name}`
+        : t.policy;
+    choices.sort((a, c) => {
+      const rank = (p: (typeof choices)[number]) =>
+        pinned ? (p === pinned ? 0 : 1) : ab ? (p === ab ? 0 : 1) : 0;
+      const byRank = rank(a) - rank(c);
+      if (byRank) return byRank;
+      return t.policy === "fastest"
+        ? state(a.name).ms - state(c.name).ms
+        : t.policy === "quality"
+          ? (c.quality ?? 0) - (a.quality ?? 0)
+          : a.input - c.input;
+    });
     if (!choices.length) return error(503, "No providers configured");
     model = choices[0].model;
     const q = b.messages[0]?.content;
@@ -231,14 +401,14 @@ export async function gateway(
       typeof q === "string" &&
       q.length < 1000 &&
       raw === JSON.stringify(b) &&
-      t.ttl > 0 &&
-      !/today|now|latest|current|\d|\b(not|never|no)\b/i.test(q);
+      t.ttl > 0;
     const group = digest(
       JSON.stringify([
         teamId,
         model,
         { ...b, messages: undefined },
         b.messages[0]?.role,
+        entitySig(typeof q === "string" ? q : ""),
       ]),
     );
     const hash = digest(group + q);
@@ -309,8 +479,7 @@ export async function gateway(
       model = p.model;
       fallback = i > 0;
       const s = state(provider);
-      if (s.until > Date.now() && !chaos) continue;
-      if (s.until) s.until = Date.now() + 30000;
+      if (shouldSkip(s, Date.now()) && !chaos) continue;
       const account = (u: any) => {
         if (u) {
           tokens += u.total_tokens;
@@ -357,7 +526,7 @@ export async function gateway(
               }
               if (payload.stream && res.body) {
                 const [client, meter] = res.body.tee();
-                s.fail = s.until = 0;
+                recordOutcome(s, true);
                 s.ms = Date.now() - then;
                 after(async () => {
                   let pending = "";
@@ -412,7 +581,7 @@ export async function gateway(
             ];
             detail += " · repaired";
           }
-          s.fail = s.until = 0;
+          recordOutcome(s, true);
           s.ms = Date.now() - then;
           if (eligible && !fallback) {
             if (cache.size >= 1000) cache.delete(cache.keys().next().value!);
@@ -423,6 +592,36 @@ export async function gateway(
               v,
               reply,
             });
+          }
+          if (
+            !internal &&
+            !chaos &&
+            !stream &&
+            !schema &&
+            !b.tools &&
+            t.shadowPercent > 0 &&
+            t.shadowModel
+          ) {
+            const candidate = choices.find(
+              (candidate) => candidate.model === t.shadowModel,
+            );
+            if (
+              candidate &&
+              candidate.model !== model &&
+              bucket(id + ":" + teamId + ":shadow") < t.shadowPercent
+            ) {
+              after(() =>
+                recordShadow({
+                  team,
+                  traceId: id,
+                  primary: p,
+                  candidate,
+                  messages: b.messages,
+                  primaryText: textOf(reply),
+                  maxTokens: max,
+                }),
+              );
+            }
           }
           await settle();
           if (stream) {
@@ -465,10 +664,8 @@ export async function gateway(
           }
           return Response.json(reply, { headers: headers() });
         } catch {
-          if (++s.fail >= 3) {
-            s.until = Date.now() + 30000;
-            break;
-          }
+          recordOutcome(s, false);
+          if (s.until > Date.now()) break; // breaker opened: stop retrying, fall back
           if (!attempt) await wait(80 + Math.random() * 40);
         }
       }

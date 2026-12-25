@@ -28,6 +28,10 @@ export const teams = pgTable("teams", {
   policy: text().notNull().default("cheapest"),
   threshold: doublePrecision().notNull().default(0.94),
   ttl: integer().notNull().default(900),
+  abModel: text("ab_model").notNull().default(""),
+  abPercent: integer("ab_percent").notNull().default(0),
+  shadowModel: text("shadow_model").notNull().default(""),
+  shadowPercent: integer("shadow_percent").notNull().default(0),
   requests: jsonb().$type<number[]>().notNull().default([]),
 });
 export const traces = pgTable("traces", {
@@ -44,6 +48,29 @@ export const traces = pgTable("traces", {
   fallback: boolean().notNull(),
   status: integer().notNull(),
   source: text().notNull(),
+  detail: text().notNull(),
+});
+export const traceOutbox = pgTable("trace_outbox", {
+  id: id(),
+  time: time(),
+  payload: jsonb("payload").$type<typeof traces.$inferInsert>().notNull(),
+  claimedAt: bigint("claimed_at", { mode: "number" }),
+  processedAt: bigint("processed_at", { mode: "number" }),
+});
+export const shadows = pgTable("shadows", {
+  id: id(),
+  time: time(),
+  team: text().notNull(),
+  sourceTrace: text("source_trace").notNull(),
+  primaryProvider: text("primary_provider").notNull(),
+  primaryModel: text("primary_model").notNull(),
+  shadowProvider: text("shadow_provider").notNull(),
+  shadowModel: text("shadow_model").notNull(),
+  status: integer().notNull(),
+  latency: integer().notNull(),
+  tokens: integer().notNull(),
+  cost: doublePrecision().notNull(),
+  similarity: doublePrecision().notNull(),
   detail: text().notNull(),
 });
 export const prompts = pgTable("prompts", {

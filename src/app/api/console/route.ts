@@ -1,5 +1,5 @@
 import { db } from "@/db";
-import { teams, traces, prompts, orders, jobs } from "@/db/schema";
+import { teams, traces, prompts, orders, jobs, shadows } from "@/db/schema";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import {
   clean,
@@ -23,13 +23,73 @@ export async function GET(r: Request) {
   if (!allowed(r))
     return json({ error: "Admin key required" }, { status: 401 });
   await seed();
-  const [ts, events, versions, runs, items] = await Promise.all([
+  const [ts, events, versions, runs, items, shadowRows] = await Promise.all([
     db.select().from(teams),
     db.select().from(traces).orderBy(desc(traces.time)).limit(5000),
     db.select().from(prompts).orderBy(desc(prompts.version)),
     db.select().from(jobs).orderBy(desc(jobs.time)).limit(40),
     db.select().from(orders),
+    db.select().from(shadows).orderBy(desc(shadows.time)).limit(500),
   ]);
+  const shadowReport = Object.values(
+    shadowRows.reduce(
+      (map, row) => {
+        const key = `${row.primaryModel} -> ${row.shadowModel}`;
+        const current = map[key] || {
+          comparison: key,
+          primaryModel: row.primaryModel,
+          shadowModel: row.shadowModel,
+          count: 0,
+          errors: 0,
+          latency: 0,
+          cost: 0,
+          similarity: 0,
+        };
+        current.count++;
+        if (row.status >= 400) current.errors++;
+        current.latency += row.latency;
+        current.cost += row.cost;
+        current.similarity += row.similarity;
+        map[key] = current;
+        return map;
+      },
+      {} as Record<string, any>,
+    ),
+  ).map((row: any) => ({
+    ...row,
+    errorRate: (row.errors * 100) / row.count,
+    avgLatency: Math.round(row.latency / row.count),
+    avgCost: row.cost / row.count,
+    avgSimilarity: row.similarity / row.count,
+  }));
+  const experiments = Object.values(
+    events.reduce(
+      (map, row) => {
+        if (!row.route.includes("·ab:")) return map;
+        const key = `${row.route}|${row.model}`;
+        const current = map[key] || {
+          route: row.route,
+          model: row.model,
+          count: 0,
+          errors: 0,
+          latency: 0,
+          cost: 0,
+        };
+        current.count++;
+        if (row.status >= 400) current.errors++;
+        current.latency += row.latency;
+        current.cost += row.cost;
+        map[key] = current;
+        return map;
+      },
+      {} as Record<string, any>,
+    ),
+  ).map((row: any) => ({
+    ...row,
+    errorRate: (row.errors * 100) / row.count,
+    avgLatency: Math.round(row.latency / row.count),
+    avgCost: row.cost / row.count,
+  }));
   return json({
     teams: ts
       .map(({ key, requests, ...t }) => t)
@@ -38,6 +98,9 @@ export async function GET(r: Request) {
     versions,
     runs: runs.map((r) => ({ ...r, data: (r.data as any).dataset ?? r.data })),
     items,
+    shadows: shadowRows,
+    shadowReport,
+    experiments,
     demo,
     providers: providers.map(({ name, model }) => ({ name, model })),
   });
